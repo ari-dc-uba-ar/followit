@@ -1,6 +1,6 @@
 {
   "name": "after-publish",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Espera a que la versión actual de un paquete aparezca en npm e informa el estado del workflow publish.yml de GitHub Actions",
   "author": "ari.dc.uba.ar",
   "type": "module",
@@ -18,13 +18,6 @@
   "engines": {
     "node": ">=22.18"
   },
-  "scripts": {
-    "test": "echo no tests yet!",
-    "test-ci": "echo no tests yet!"
-  },
-  "devDependencies": {
-    "qa-control": "^0.12.1"
-  },
   "keywords": [
     "npm",
     "publish",
@@ -40,6 +33,16 @@
   },
   "homepage": "https://github.com/ari-dc-uba-ar/after-publish#readme",
   "license": "MIT",
+  "dependencies": {
+    "commendatore": "^0.1.0"
+  },
+  "devDependencies": {
+    "qa-control": "^0.15.4"
+  },
+  "scripts": {
+    "test": "echo no tests yet!",
+    "test-ci": "echo no tests yet!"
+  },
   "qa-control": {
     "run-in": "server",
     "type": "cmd-tool",
@@ -47,8 +50,5 @@
       "skip_tests": true
     },
     "multilang": "no"
-  },
-  "dependencies": {
-    "commendatore": "^0.0.3"
   }
 }

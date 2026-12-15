@@ -89,7 +89,8 @@ export function parseArgs(argv) {
             + 'informando el push pendiente, el workflow publish.yml de GitHub Actions y el estado en npm.',
         examples: ['after-publish', 'after-publish ../otro-paquete'],
         exitCodes: EXIT_CODES,
-    }, (base) => cli({ ...base, parameters: ['[dir]'] }, undefined, argv)).parsed;
+        argv,
+    }, (base, args) => cli({ ...base, parameters: ['[dir]'] }, undefined, args)).parsed;
 }
 
 /**
