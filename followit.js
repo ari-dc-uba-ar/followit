@@ -3,7 +3,7 @@
  * Sigue un push: el estado de los workflows de GitHub Actions del último commit pusheado y, si el push
  * publica una versión (el tag de la versión del package.json todavía no está en npm), su publicación en npm.
  *
- * Este módulo no tiene efectos al importarse. La línea de comandos está en bin/after-publish-cli.js.
+ * Este módulo no tiene efectos al importarse. La línea de comandos está en bin/followit-cli.js.
  *
  * Token de GitHub (opcional, se busca en este orden): GITHUB_TOKEN, GH_TOKEN, `gh auth token`.
  * Mientras falte pushear commits o el tag al remoto, se informa "push pending" y no se consulta nada más.

@@ -4,16 +4,16 @@
   "description": "Sigue un push: los workflows de GitHub Actions del último commit, la publicación en npm si el push publica una versión, y las cucardas del README",
   "author": "ari.dc.uba.ar",
   "type": "module",
-  "main": "after-publish.js",
+  "main": "followit.js",
   "exports": {
-    ".": "./after-publish.js"
+    ".": "./followit.js"
   },
   "bin": {
-    "followit": "bin/after-publish-cli.js"
+    "followit": "bin/followit-cli.js"
   },
   "files": [
     "bin",
-    "after-publish.js"
+    "followit.js"
   ],
   "engines": {
     "node": ">=22.18"
@@ -26,12 +26,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ari-dc-uba-ar/after-publish.git"
+    "url": "git+https://github.com/ari-dc-uba-ar/followit.git"
   },
   "bugs": {
-    "url": "https://github.com/ari-dc-uba-ar/after-publish/issues"
+    "url": "https://github.com/ari-dc-uba-ar/followit/issues"
   },
-  "homepage": "https://github.com/ari-dc-uba-ar/after-publish#readme",
+  "homepage": "https://github.com/ari-dc-uba-ar/followit#readme",
   "license": "MIT",
   "dependencies": {
     "commendatore": "^0.1.0"
