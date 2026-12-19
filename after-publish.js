@@ -1,14 +1,14 @@
 // @ts-check
 /*
- * Espera a que la versión actual de un paquete aparezca publicada en npmjs.
- * Mientras no esté, informa el estado del workflow publish.yml en GitHub Actions.
+ * Sigue un push: el estado de los workflows de GitHub Actions del último commit pusheado y, si el push
+ * publica una versión (el tag de la versión del package.json todavía no está en npm), su publicación en npm.
  *
  * Este módulo no tiene efectos al importarse. La línea de comandos está en bin/after-publish-cli.js.
  *
  * Token de GitHub (opcional, se busca en este orden): GITHUB_TOKEN, GH_TOKEN, `gh auth token`.
  * Mientras falte pushear commits o el tag al remoto, se informa "push pending" y no se consulta nada más.
- * Después, npm se consulta en cada vuelta (cada 5 s). Con token, GitHub también; sin token la API de GitHub
- * permite 60 consultas por hora, por eso se consulta solo 4 veces: a los 5, 15, 25 y 35 s de terminado el push.
+ * Después, npm se consulta en cada vuelta (cada 5 s) mientras se espere la publicación. Con token, GitHub también;
+ * sin token la API de GitHub permite 60 consultas por hora, por eso se consulta hasta 30 veces, cada 10 s.
  */
 
 import { readFile } from 'node:fs/promises';
@@ -19,19 +19,20 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const execFileAsync = promisify(execFile);
 
-const WORKFLOW_FILE = 'publish.yml';
 const TAG_PREFIX = 'v';
 const GIT_REMOTE = 'origin';
 /** npm se consulta en cada vuelta; con token, GitHub también */
 const TICK_MS = 5000;
 const GITHUB_FIRST_MS_WITHOUT_TOKEN = 5000;
 const GITHUB_INTERVAL_MS_WITHOUT_TOKEN = 10000;
-const GITHUB_MAX_QUERIES_WITHOUT_TOKEN = 4;
+const GITHUB_MAX_QUERIES_WITHOUT_TOKEN = 30;
+/** si pasado este tiempo desde el push GitHub no muestra ejecuciones para el commit, se da por hecho que no las hay */
+const NO_RUNS_GRACE_MS = 2 * 60 * 1000;
 const TIMEOUT_MS = 20 * 60 * 1000;
 
-/** Resultado de waitForPublish, usado también como código de salida del comando. */
+/** Resultado de followPush, usado también como código de salida del comando. */
 export const EXIT_CODE = Object.freeze({
-    published: 0,
+    success: 0,
     workflowFailed: 1,
     timeout: 2,
     configError: 3,
@@ -40,9 +41,9 @@ export const EXIT_CODE = Object.freeze({
 /** Qué significa cada resultado; el CLI lo usa para documentar los códigos de salida en su ayuda. */
 /** @type {Readonly<Record<keyof typeof EXIT_CODE, string>>} */
 export const EXIT_CODE_DESCRIPTION = Object.freeze({
-    published: 'la versión está publicada en npm',
-    workflowFailed: 'el workflow terminó sin éxito (failure, cancelled, etc.)',
-    timeout: 'se agotó el tiempo de espera',
+    success: 'los workflows terminaron bien y, si había una publicación pendiente, la versión está en npm',
+    workflowFailed: 'algún workflow terminó sin éxito (failure, cancelled, etc.)',
+    timeout: 'se agotó el tiempo de espera, o las consultas a GitHub sin token, antes de saber el resultado',
     configError: 'error de configuración (package.json inválido, repositorio no reconocido, etc.)',
 });
 
@@ -57,7 +58,7 @@ const NPM_NAME_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]
  * la salida decida cómo presentarlo; las demás (encabezado, detalles) llegan sin `time`.
  * @typedef {(line: string, level?: LogLevel, time?: Date) => void} LogFunction
  */
-/** @typedef {{ id: number, status: string, conclusion: string | null, htmlUrl: string, headBranch: string | null }} RunInfo */
+/** @typedef {{ id: number, workflowId: number, name: string, status: string, conclusion: string | null, htmlUrl: string }} RunInfo */
 
 /** @type {Record<string, string>} */
 const STATUS_TEXT = {
@@ -161,11 +162,11 @@ async function gitOutput(dir, args) {
 
 /**
  * @param {string} dir
- * @param {string} tag
- * @returns {Promise<string | null>}
+ * @param {string} ref un tag, una rama o HEAD
+ * @returns {Promise<string | null>} el hash del commit, o null si no existe
  */
-async function getTagCommit(dir, tag) {
-    const sha = await gitOutput(dir, ['rev-list', '-n', '1', tag, '--']);
+async function getCommit(dir, ref) {
+    const sha = await gitOutput(dir, ['rev-list', '-n', '1', ref, '--']);
     return sha != null && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
 }
 
@@ -236,36 +237,40 @@ export async function getNpmVersionStatus(name, version) {
  */
 function parseRun(run) {
     if (!isRecord(run)) return null;
-    const { id, status, conclusion, html_url: htmlUrl, head_branch: headBranch } = run;
-    if (typeof id !== 'number' || typeof status !== 'string' || typeof htmlUrl !== 'string') return null;
+    const { id, workflow_id: workflowId, name, status, conclusion, html_url: htmlUrl } = run;
+    if (typeof id !== 'number' || typeof workflowId !== 'number' || typeof status !== 'string' || typeof htmlUrl !== 'string') return null;
     return {
         id,
+        workflowId,
+        name: typeof name === 'string' ? name : `workflow ${workflowId}`,
         status,
         conclusion: typeof conclusion === 'string' ? conclusion : null,
         htmlUrl,
-        headBranch: typeof headBranch === 'string' ? headBranch : null,
     };
 }
 
 /**
- * Devuelve la ejecución más reciente del workflow para el commit del tag
- * (o, si no se conoce el commit, para la rama/tag con ese nombre).
+ * Devuelve, para cada workflow que corrió sobre alguno de los commits indicados, su ejecución más reciente
+ * (un workflow puede tener varias, por ejemplo si se volvió a ejecutar), ordenadas por nombre.
  * @param {PackageInfo} info
- * @param {string} tag
- * @param {string | null} sha
+ * @param {string[]} shas
  * @param {string | null} token
- * @returns {Promise<RunInfo | null>}
+ * @returns {Promise<RunInfo[]>}
  */
-export async function getWorkflowRun(info, tag, sha, token) {
-    const params = new URLSearchParams({ per_page: '10' });
-    if (sha != null) params.set('head_sha', sha);
-    const data = await githubGet(info, `/actions/workflows/${encodeURIComponent(WORKFLOW_FILE)}/runs?${params}`, token);
-    if (data == null) throw new Error(`no se encontró ${WORKFLOW_FILE} en ${info.owner}/${info.repo}`);
-    for (const rawRun of recordArray(data, 'workflow_runs')) {
-        const run = parseRun(rawRun);
-        if (run != null && (sha != null || run.headBranch === tag)) return run;
+export async function getCommitRuns(info, shas, token) {
+    /** @type {Map<number, RunInfo>} */
+    const latestByWorkflow = new Map();
+    for (const sha of shas) {
+        const params = new URLSearchParams({ head_sha: sha, per_page: '100' });
+        const data = await githubGet(info, `/actions/runs?${params}`, token);
+        if (data == null) throw new Error(`no se encontró el repositorio ${info.owner}/${info.repo} en GitHub`);
+        for (const rawRun of recordArray(data, 'workflow_runs')) {
+            const run = parseRun(rawRun);
+            // GitHub las devuelve de la más reciente a la más antigua
+            if (run != null && !latestByWorkflow.has(run.workflowId)) latestByWorkflow.set(run.workflowId, run);
+        }
     }
-    return null;
+    return [...latestByWorkflow.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /**
@@ -280,7 +285,7 @@ async function githubGet(info, path, token) {
     const headers = {
         accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28',
-        'user-agent': 'after-publish',
+        'user-agent': 'followit',
     };
     if (token != null) headers.authorization = `Bearer ${token}`;
     const res = await fetch(url, { headers });
@@ -347,6 +352,8 @@ function jobName(job) {
 }
 
 const FAILED_CONCLUSIONS = ['failure', 'timed_out', 'cancelled', 'startup_failure'];
+/** conclusiones de una ejecución terminada que no son un fallo */
+const OK_CONCLUSIONS = ['success', 'skipped', 'neutral'];
 const MAX_ANNOTATIONS_PER_JOB = 5;
 
 /**
@@ -389,6 +396,14 @@ function describeRun(run) {
 }
 
 /**
+ * @param {RunInfo} run
+ * @returns {boolean}
+ */
+function runFailed(run) {
+    return run.status === 'completed' && !OK_CONCLUSIONS.includes(run.conclusion ?? '');
+}
+
+/**
  * @typedef {{
  *   info: PackageInfo,
  *   dir: string,
@@ -401,12 +416,28 @@ function describeRun(run) {
  *   githubEveryTicks: number,
  *   githubMaxQueries: number | null,
  *   start: number,
- *   shownRunUrl: string | null,
+ *   shownRunUrls: Set<string>,
+ *   reportedFailures: Set<number>,
+ *   reportedStatus: Map<string, string>,
+ *   lastStatusLine: string | null,
+ *   statusChecks: number,
+ *   statusLines: number,
  *   githubQueries: number,
- *   npmValidating: boolean,
- *   workflowDone: boolean,
  *   pushedAtTick: number | null,
+ *   pushedAt: number | null,
+ *   headSha: string | null,
+ *   publishExpected: boolean,
+ *   npmPublished: boolean,
+ *   runsDone: boolean,
+ *   runsFailed: boolean,
+ *   runsUnknown: boolean,
  * }} WatchState
+ * reportedStatus: lo último que se informó de cada workflow (y de npm), por nombre.
+ * statusChecks, statusLines: cuántos estados se consultaron y cuántos se informaron (cambiaron), para saber si en una
+ * vuelta del ciclo no cambió ninguno.
+ * headSha: el último commit pusheado, cuyos workflows se siguen.
+ * publishExpected: si el push publica una versión (el tag existe y la versión todavía no está en npm).
+ * runsUnknown: sin token se agotaron las consultas a GitHub antes de que terminaran los workflows.
  */
 
 /**
@@ -418,7 +449,7 @@ async function prepareWatch(dir, log) {
     const info = await readPackageInfo(dir);
     const tag = `${TAG_PREFIX}${info.version}`;
     const token = await getGithubToken();
-    const sha = await getTagCommit(dir, tag);
+    const sha = await getCommit(dir, tag);
     const uncommitted = await hasUncommittedChanges(dir);
     return {
         info,
@@ -432,11 +463,21 @@ async function prepareWatch(dir, log) {
         githubEveryTicks: token != null ? 1 : GITHUB_INTERVAL_MS_WITHOUT_TOKEN / TICK_MS,
         githubMaxQueries: token != null ? null : GITHUB_MAX_QUERIES_WITHOUT_TOKEN,
         start: Date.now(),
-        shownRunUrl: null,
+        shownRunUrls: new Set(),
+        reportedFailures: new Set(),
+        reportedStatus: new Map(),
+        lastStatusLine: null,
+        statusChecks: 0,
+        statusLines: 0,
         githubQueries: 0,
-        npmValidating: false,
-        workflowDone: false,
         pushedAtTick: null,
+        pushedAt: null,
+        headSha: null,
+        publishExpected: false,
+        npmPublished: false,
+        runsDone: false,
+        runsFailed: false,
+        runsUnknown: false,
     };
 }
 
@@ -446,11 +487,11 @@ async function prepareWatch(dir, log) {
  */
 function printHeader(state) {
     const { info, tag, sha, uncommitted, token, log } = state;
-    log(`Esperando ${info.name}@${info.version} — ${info.owner}/${info.repo}, tag ${tag}`
+    log(`Siguiendo ${info.owner}/${info.repo} — ${info.name}@${info.version}, tag ${tag}`
         + (sha != null ? ` (${sha.slice(0, 7)})` : ' (tag no encontrado localmente)'));
     if (uncommitted) log(`uncommitted: hay cambios sin commitear (no forman parte de ${tag})`, 'warning');
     if (token == null) {
-        log(`Sin token de GitHub: ${WORKFLOW_FILE} se consulta ${GITHUB_MAX_QUERIES_WITHOUT_TOKEN} veces, `
+        log(`Sin token de GitHub: las GitHub Actions se consultan hasta ${GITHUB_MAX_QUERIES_WITHOUT_TOKEN} veces, `
             + `cada ${GITHUB_INTERVAL_MS_WITHOUT_TOKEN / 1000} s a partir de los ${GITHUB_FIRST_MS_WITHOUT_TOKEN / 1000} s de terminado el push.`
             + ' Para más detalle, definí GITHUB_TOKEN o usá `gh auth login`.', 'warning');
     }
@@ -477,44 +518,108 @@ async function checkNpm(info) {
 }
 
 /**
+ * Al confirmarse el push: toma el último commit pusheado y decide si el push publica una versión.
+ * No la publica si la versión ya está en npm o si su tag no existe; en ese caso lo informa y solo se siguen los workflows.
+ * @param {WatchState} state
+ * @param {Date} now
+ * @returns {Promise<void>}
+ */
+async function startFollowing(state, now) {
+    state.headSha = await getCommit(state.dir, 'HEAD');
+    const { name, version } = state.info;
+    if (state.sha == null) {
+        state.log(`sin publicación pendiente: el tag ${state.tag} no existe`, 'info', now);
+        return;
+    }
+    const npm = await checkNpm(state.info);
+    if (npm.status === 'published') {
+        state.log(`sin publicación pendiente: ${name}@${version} ya está en npm`, 'info', now);
+        return;
+    }
+    state.publishExpected = true;
+}
+
+/**
+ * Commits cuyos workflows se siguen: el último pusheado y, si hay una publicación pendiente, el del tag.
+ * @param {WatchState} state
+ * @returns {string[]}
+ */
+function followedCommits(state) {
+    /** @type {Set<string>} */
+    const shas = new Set();
+    if (state.headSha != null) shas.add(state.headSha);
+    if (state.publishExpected && state.sha != null) shas.add(state.sha);
+    return [...shas];
+}
+
+/**
  * @param {WatchState} state
  * @param {number} tick
  * @returns {boolean}
  */
 function shouldQueryGithub(state, tick) {
-    // si npm ya la está validando, el workflow ya publicó: no hace falta seguir mirándolo
-    if (state.npmValidating) return false;
-    // si el workflow ya terminó bien, solo falta esperar a npm
-    if (state.workflowDone) return false;
-    const queriesLeft = state.githubMaxQueries == null || state.githubQueries < state.githubMaxQueries;
+    if (state.runsDone || state.runsUnknown) return false;
     if (state.pushedAtTick == null) return false;
+    const queriesLeft = state.githubMaxQueries == null || state.githubQueries < state.githubMaxQueries;
     const sinceFirst = tick - state.pushedAtTick - state.githubFirstTick;
     return sinceFirst >= 0 && sinceFirst % state.githubEveryTicks === 0 && queriesLeft;
 }
 
 /**
- * Consulta el workflow y devuelve el texto a informar, si terminó y si terminó sin éxito.
+ * Informa el estado de un workflow (o de npm) en su propio renglón, solo si cambió desde lo último que se informó de él.
+ * @param {WatchState} state
+ * @param {string} name
+ * @param {string} text
+ * @param {Date} now
+ * @returns {void}
+ */
+function reportStatus(state, name, text, now) {
+    state.statusChecks++;
+    if (state.reportedStatus.get(name) === text) return;
+    state.reportedStatus.set(name, text);
+    state.lastStatusLine = `${name}: ${text}`;
+    state.statusLines++;
+    state.log(state.lastStatusLine, 'info', now);
+}
+
+/**
+ * Consulta los workflows de los commits seguidos. Informa el enlace de cada ejecución nueva, el estado de cada una
+ * que cambió y el detalle de cada una que falla, y devuelve si terminaron.
  * @param {WatchState} state
  * @param {Date} now
- * @returns {Promise<{ text: string, done: boolean, failed: boolean, details: string[] }>}
+ * @returns {Promise<{ done: boolean, failed: boolean }>}
  */
-async function checkWorkflow(state, now) {
+async function checkActions(state, now) {
     state.githubQueries++;
+    /** @type {RunInfo[]} */
+    let runs;
     try {
-        const run = await getWorkflowRun(state.info, state.tag, state.sha, state.token);
-        if (run == null) return { text: 'todavía sin ejecución', done: false, failed: false, details: [] };
-        if (run.htmlUrl !== state.shownRunUrl) {
-            state.log(`ejecución: ${run.htmlUrl}`, 'info', now);
-            state.shownRunUrl = run.htmlUrl;
-        }
-        const done = run.status === 'completed';
-        const failed = done && run.conclusion !== 'success';
-        const details = failed ? await describeFailure(state, run) : [];
-        const progress = done ? null : await describeProgress(state, run);
-        return { text: describeRun(run) + (progress != null ? ` — ${progress}` : ''), done, failed, details };
+        runs = await getCommitRuns(state.info, followedCommits(state), state.token);
     } catch (err) {
-        return { text: `error (${describeError(err)})`, done: false, failed: false, details: [] };
+        reportStatus(state, 'actions', `error (${describeError(err)})`, now);
+        return { done: false, failed: false };
     }
+    if (runs.length === 0) {
+        const done = state.pushedAt != null && Date.now() - state.pushedAt > NO_RUNS_GRACE_MS;
+        reportStatus(state, 'actions', done ? 'no hay ejecuciones para este commit' : 'todavía sin ejecuciones', now);
+        return { done, failed: false };
+    }
+    for (const run of runs) {
+        if (!state.shownRunUrls.has(run.htmlUrl)) {
+            state.log(`${run.name}: ${run.htmlUrl}`, 'info', now);
+            state.shownRunUrls.add(run.htmlUrl);
+        }
+        const progress = run.status === 'completed' ? null : await describeProgress(state, run);
+        reportStatus(state, run.name, describeRun(run) + (progress != null ? ` — ${progress}` : ''), now);
+        if (runFailed(run) && !state.reportedFailures.has(run.id)) {
+            state.reportedFailures.add(run.id);
+            (await describeFailure(state, run)).forEach((detail) => { state.log(`      ${detail}`); });
+        }
+    }
+    return {
+        done: runs.every((run) => run.status === 'completed'),
+        failed: runs.some(runFailed),
+    };
 }
 
 /**
@@ -550,14 +655,16 @@ async function describeFailure(state, run) {
 }
 
 /**
- * Ejecuta una vuelta del ciclo e informa una línea con lo consultado en ella.
- * Si se consultó el workflow, la línea informa su estado: que npm no la tiene se sobrentiende
- * (si la tuviera, ya se habría terminado, y si la estuviera validando, no se consultaría el workflow).
+ * Ejecuta una vuelta del ciclo e informa, en un renglón cada uno, los estados que cambiaron; si no cambió ninguno,
+ * agrega un punto al último renglón informado.
+ * Mientras los workflows no terminaron, que npm todavía no tiene la versión se sobrentiende: el estado de npm
+ * se informa solo si es otro (validando, error) o si los workflows ya terminaron.
  * Devuelve el código de salida si hay que terminar, o null para seguir.
  * @param {WatchState} state
  * @param {number} tick
  * @returns {Promise<number | null>}
  */
+// eslint-disable-next-line complexity
 async function watchTick(state, tick) {
     const now = new Date();
     if (state.pushedAtTick == null) {
@@ -567,27 +674,46 @@ async function watchTick(state, tick) {
             return checkTimeout(state);
         }
         state.pushedAtTick = tick;
+        state.pushedAt = Date.now();
+        await startFollowing(state, now);
     }
-    const npm = await checkNpm(state.info);
-    if (npm.status === 'validating') state.npmValidating = true;
-    if (npm.status === 'published') {
-        state.log(`publicado en npm: ${state.info.name}@${state.info.version}`, 'info', now);
-        return EXIT_CODE.published;
+    const statusChecks = state.statusChecks;
+    const statusLines = state.statusLines;
+    if (state.publishExpected && !state.npmPublished) {
+        const npm = await checkNpm(state.info);
+        if (npm.status === 'published') {
+            state.npmPublished = true;
+            state.log(`publicado en npm: ${state.info.name}@${state.info.version}`, 'info', now);
+        } else if (npm.status !== 'absent' || state.runsDone || state.runsUnknown) {
+            reportStatus(state, 'npm', npm.text, now);
+        }
     }
-    const npmLine = `npm: ${npm.text}`;
-    let failed = false;
     if (shouldQueryGithub(state, tick)) {
-        const workflow = await checkWorkflow(state, now);
-        const workflowText = `${WORKFLOW_FILE}: ${workflow.text}`;
-        state.log(npm.status === 'error' ? `${npmLine} | ${workflowText}` : workflowText, 'info', now);
-        workflow.details.forEach((detail) => { state.log(`      ${detail}`); });
-        state.workflowDone = workflow.done;
-        failed = workflow.failed;
-    } else {
-        state.log(npmLine, 'info', now);
+        const actions = await checkActions(state, now);
+        state.runsDone = actions.done;
+        state.runsFailed = actions.failed;
     }
-    if (failed) return EXIT_CODE.workflowFailed;
-    return checkTimeout(state);
+    if (state.statusChecks > statusChecks && state.statusLines === statusLines && state.lastStatusLine != null) {
+        state.log(state.lastStatusLine, 'info', now);
+    }
+    if (!state.runsDone && !state.runsUnknown && state.githubMaxQueries != null && state.githubQueries >= state.githubMaxQueries) {
+        state.runsUnknown = true;
+        state.log(`sin token: se hicieron las ${state.githubMaxQueries} consultas a GitHub y los workflows todavía no terminaron`, 'warning', now);
+    }
+    return finalResult(state) ?? checkTimeout(state);
+}
+
+/**
+ * @param {WatchState} state
+ * @returns {number | null} el código de salida si ya se sabe el resultado, o null para seguir
+ */
+function finalResult(state) {
+    if (state.runsDone && state.runsFailed) return EXIT_CODE.workflowFailed;
+    const npmDone = !state.publishExpected || state.npmPublished;
+    if (!npmDone) return null;
+    if (state.runsDone) return EXIT_CODE.success;
+    if (state.runsUnknown) return EXIT_CODE.timeout;
+    return null;
 }
 
 /**
@@ -609,8 +735,8 @@ async function refreshVersion(state, now) {
     if (info.name === state.info.name && info.version === state.info.version) return;
     state.info = info;
     state.tag = `${TAG_PREFIX}${info.version}`;
-    state.sha = await getTagCommit(state.dir, state.tag);
-    state.log(`versión cambiada: ahora espera ${info.name}@${info.version}, tag ${state.tag}`
+    state.sha = await getCommit(state.dir, state.tag);
+    state.log(`versión cambiada: ahora sigue ${info.name}@${info.version}, tag ${state.tag}`
         + (state.sha != null ? ` (${state.sha.slice(0, 7)})` : ' (tag no encontrado localmente)'), 'info', now);
 }
 
@@ -628,18 +754,19 @@ function checkTimeout(state) {
  * @typedef {{
  *   dir: string,
  *   log: LogFunction,
- * }} WaitForPublishOptions
+ * }} FollowOptions
  * dir: carpeta del paquete (la que tiene el package.json); log: recibe cada línea a informar.
  */
 
 /**
- * Espera a que la versión del package.json de `options.dir` esté publicada en npm, informando una línea por cada consulta (cada 5 s).
- * Devuelve EXIT_CODE.published, EXIT_CODE.workflowFailed o EXIT_CODE.timeout.
+ * Sigue el push de la carpeta `options.dir` hasta que terminan los workflows del último commit y, si el push publica
+ * una versión, hasta que está en npm; informa una línea por cada consulta (cada 5 s).
+ * Devuelve EXIT_CODE.success, EXIT_CODE.workflowFailed o EXIT_CODE.timeout.
  * Si el package.json no es válido o el repositorio no es de GitHub, lanza un error.
- * @param {WaitForPublishOptions} options
+ * @param {FollowOptions} options
  * @returns {Promise<number>}
  */
-export async function waitForPublish(options) {
+export async function followPush(options) {
     const state = await prepareWatch(resolve(options.dir), options.log);
     printHeader(state);
     for (let tick = 0; ; tick++) {
@@ -648,4 +775,100 @@ export async function waitForPublish(options) {
         if (exitCode != null) return exitCode;
         await sleep(Math.max(0, TICK_MS - (Date.now() - tickStart)));
     }
+}
+
+/** @typedef {{ alt: string, url: string }} Badge */
+/**
+ * Lo que muestra una cucarda: su texto en dos partes y el color de fondo de cada una (`#rrggbb`).
+ * Una imagen que no es SVG (por ejemplo, una bandera de idioma) no tiene texto: llega con `message` null.
+ * @typedef {{ label: string, message: string | null, labelColor: string | null, color: string | null }} BadgeImage
+ */
+
+/** Imágenes de Markdown `![alt](url)` y etiquetas HTML `<img src="url" alt="alt">` del README. */
+const MARKDOWN_IMAGE = /!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g;
+const HTML_IMAGE = /<img\b[^>]*>/gi;
+
+/**
+ * Las cucardas del README.md de la carpeta: sus imágenes con dirección http(s), en el orden en que aparecen.
+ * Si no hay README.md, no hay cucardas.
+ * @param {string} dir
+ * @returns {Promise<Badge[]>}
+ */
+export async function readReadmeBadges(dir) {
+    /** @type {string} */
+    let readme;
+    try {
+        readme = await readFile(join(dir, 'README.md'), 'utf8');
+    } catch (err) {
+        if (isRecord(err) && err.code === 'ENOENT') return [];
+        throw err;
+    }
+    /** @type {{ index: number, badge: Badge }[]} */
+    const found = [];
+    for (const match of readme.matchAll(MARKDOWN_IMAGE)) {
+        found.push({ index: match.index, badge: { alt: match[1], url: match[2] } });
+    }
+    for (const match of readme.matchAll(HTML_IMAGE)) {
+        const src = /\bsrc="(https?:\/\/[^"]+)"/i.exec(match[0]);
+        const alt = /\balt="([^"]*)"/i.exec(match[0]);
+        if (src != null) found.push({ index: match.index, badge: { alt: alt?.[1] ?? '', url: src[1] } });
+    }
+    return found.sort((a, b) => a.index - b.index).map((item) => item.badge);
+}
+
+/** Colores que en las cucardas son del texto, su sombra o el recorte de los bordes, no del fondo. */
+const NON_BACKGROUND_COLORS = ['#fff', '#ffffff', '#010101', '#000', '#000000', '#bbb', '#bbbbbb', '#ccc', '#cccccc'];
+
+/**
+ * @param {string} color `#rgb` o `#rrggbb`
+ * @returns {string} `#rrggbb` en minúsculas
+ */
+function normalizeColor(color) {
+    const hex = color.slice(1).toLowerCase();
+    return '#' + (hex.length === 3 ? hex.split('').map((digit) => digit + digit).join('') : hex);
+}
+
+/**
+ * Interpreta el SVG de una cucarda. El texto sale del `aria-label` o del `<title>` ("etiqueta: valor" en shields.io,
+ * "etiqueta - valor" en GitHub Actions), o si no de los `<text>`; los colores de fondo son los colores de relleno
+ * (`fill` y `stop-color`) que no son del texto: el primero es el de la etiqueta y el último el del valor.
+ * @param {string} svg
+ * @param {string} alt el texto alternativo de la imagen en el README, si el SVG no tiene texto
+ * @returns {BadgeImage}
+ */
+// eslint-disable-next-line complexity
+export function parseBadgeSvg(svg, alt) {
+    const title = /\baria-label="([^"]+)"/.exec(svg)?.[1] ?? /<title>([^<]+)<\/title>/.exec(svg)?.[1] ?? null;
+    const split = title == null ? null : /^(.+?)(?:: | - )(.+)$/.exec(title);
+    /** @type {string[]} */
+    const texts = [];
+    for (const match of svg.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)) {
+        const text = match[1].trim();
+        if (text !== '' && !texts.includes(text)) texts.push(text);
+    }
+    const label = split?.[1] ?? texts[0] ?? alt;
+    const message = split?.[2] ?? (texts.length > 1 ? texts[texts.length - 1] : title);
+    /** @type {string[]} */
+    const colors = [];
+    for (const match of svg.matchAll(/\b(?:fill|stop-color)="(#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?)"/g)) {
+        const color = normalizeColor(match[1]);
+        if (!NON_BACKGROUND_COLORS.includes(color)) colors.push(color);
+    }
+    return { label, message, labelColor: colors[0] ?? null, color: colors.length > 1 ? colors[colors.length - 1] : null };
+}
+
+/**
+ * Pide la imagen de una cucarda. Los servicios de cucardas guardan copias por unos minutos; un parámetro distinto
+ * en cada pedido evita al menos la copia del navegador o de la CDN que no lo tenga en cuenta.
+ * @param {Badge} badge
+ * @returns {Promise<BadgeImage | null>} `null` si la imagen no es SVG: no es una cucarda (por ejemplo una bandera)
+ */
+export async function fetchBadge(badge) {
+    const url = new URL(badge.url);
+    url.searchParams.set('t', String(Date.now()));
+    const res = await fetch(url, { headers: { 'user-agent': 'followit' } });
+    if (!res.ok) throw new Error(`${url.host} respondió ${res.status}`);
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('svg')) return null;
+    return parseBadgeSvg(await res.text(), badge.alt);
 }

@@ -1,7 +1,7 @@
 {
-  "name": "after-publish",
+  "name": "followit",
   "version": "0.1.2",
-  "description": "Espera a que la versión actual de un paquete aparezca en npm e informa el estado del workflow publish.yml de GitHub Actions",
+  "description": "Sigue un push: los workflows de GitHub Actions del último commit, la publicación en npm si el push publica una versión, y las cucardas del README",
   "author": "ari.dc.uba.ar",
   "type": "module",
   "main": "after-publish.js",
@@ -9,7 +9,7 @@
     ".": "./after-publish.js"
   },
   "bin": {
-    "after-publish": "bin/after-publish-cli.js"
+    "followit": "bin/after-publish-cli.js"
   },
   "files": [
     "bin",
@@ -37,7 +37,7 @@
     "commendatore": "^0.1.0"
   },
   "devDependencies": {
-    "qa-control": "^0.15.4"
+    "qa-control": "^1.0.1"
   },
   "scripts": {
     "test": "echo no tests yet!",
@@ -49,6 +49,9 @@
     "gha": {
       "skip_tests": true
     },
-    "multilang": "no"
+    "multilang": "no",
+    "silenced": [
+      "invalid_repository_section_in_package_json"
+    ]
   }
 }
