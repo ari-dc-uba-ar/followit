@@ -3,7 +3,9 @@
 
 import { setTimeout as sleep } from 'node:timers/promises';
 import { cli, parseCommandLine, runMain } from 'commendatore';
-import { followPush, readReadmeBadges, fetchBadge, describeError, EXIT_CODE, EXIT_CODE_DESCRIPTION } from '../followit.js';
+import {
+    followPush, readPackageInfo, getPublishTime, readReadmeBadges, fetchBadge, describeError, EXIT_CODE, EXIT_CODE_DESCRIPTION,
+} from '../followit.js';
 
 /** @typedef {import('../followit.js').LogLevel} LogLevel */
 /** @typedef {import('../followit.js').FollowOptions} FollowOptions */
@@ -21,6 +23,16 @@ const ANSI_CLEAR_LINE = '\r\u001b[2K';
 const BADGES_FIRST_WAIT_MS = 1000;
 const BADGES_CHECK_MS = 10000;
 const BADGES_INTERVAL_MS = 2000;
+
+/** Unidades para decir hace cuánto se publicó, de mayor a menor (el mes de 30 días y el año de 365). */
+const AGE_UNITS = [
+    { ms: 365 * 24 * 60 * 60 * 1000, singular: 'año', plural: 'años' },
+    { ms: 30 * 24 * 60 * 60 * 1000, singular: 'mes', plural: 'meses' },
+    { ms: 24 * 60 * 60 * 1000, singular: 'día', plural: 'días' },
+    { ms: 60 * 60 * 1000, singular: 'hora', plural: 'horas' },
+    { ms: 60 * 1000, singular: 'minuto', plural: 'minutos' },
+    { ms: 1000, singular: 'segundo', plural: 'segundos' },
+];
 
 /** Solo se usa color si la salida es una terminal y no se pidió lo contrario con NO_COLOR (https://no-color.org). */
 const useColor = process.stdout.isTTY === true && !process.env.NO_COLOR;
@@ -100,7 +112,14 @@ export function parseArgs(argv) {
         examples: ['followit', 'followit ../otro-paquete'],
         exitCodes: EXIT_CODES,
         argv,
-    }, (base, args) => cli({ ...base, parameters: ['[dir]'] }, undefined, args)).parsed;
+    }, (base, args) => cli({
+        ...base,
+        parameters: ['[dir]'],
+        flags: {
+            ...base.flags,
+            verbose: { type: Boolean, description: 'Informa también el paso en curso de cada job' },
+        },
+    }, undefined, args)).parsed;
 }
 
 /**
@@ -114,6 +133,7 @@ export async function main(argv) {
     const options = {
         dir: parsed._.dir ?? '.',
         log: output.log,
+        verbose: parsed.flags.verbose === true,
     };
     /** @type {number} */
     let code;
@@ -126,8 +146,37 @@ export async function main(argv) {
     } finally {
         output.close();
     }
+    await showPublishAge(options.dir);
     await showBadges(options.dir);
     return code;
+}
+
+/**
+ * Hace cuánto pasó algo, en la unidad más grande en la que redondea a 2 o más (89 s son "89 segundos";
+ * 91 s, "2 minutos").
+ * @param {number} ms
+ * @returns {string}
+ */
+export function formatAge(ms) {
+    const elapsed = Math.max(0, ms);
+    const unit = AGE_UNITS.find((candidate) => Math.round(elapsed / candidate.ms) >= 2) ?? AGE_UNITS[AGE_UNITS.length - 1];
+    const amount = Math.round(elapsed / unit.ms);
+    return `hace ${amount} ${amount === 1 ? unit.singular : unit.plural}`;
+}
+
+/**
+ * Informa hace cuánto se publicó en npm la versión del package.json, o que no está publicada.
+ * @param {string} dir
+ * @returns {Promise<void>}
+ */
+async function showPublishAge(dir) {
+    try {
+        const { name, version } = await readPackageInfo(dir);
+        const published = await getPublishTime(name, version);
+        process.stdout.write(`v${version} ${published == null ? 'no publicada' : formatAge(Date.now() - published.getTime())}\n`);
+    } catch (err) {
+        console.error(colored(`no se pudo consultar la fecha de publicación: ${describeError(err)}`, 'warning'));
+    }
 }
 
 /**

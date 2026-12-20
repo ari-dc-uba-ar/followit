@@ -41,7 +41,8 @@
   },
   "scripts": {
     "test": "echo no tests yet!",
-    "test-ci": "echo no tests yet!"
+    "test-ci": "echo no tests yet!",
+    "start": "node bin/followit-cli.js"
   },
   "qa-control": {
     "run-in": "server",

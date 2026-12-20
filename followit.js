@@ -232,6 +232,19 @@ export async function getNpmVersionStatus(name, version) {
 }
 
 /**
+ * Fecha en que se publicó una versión, según el documento completo del paquete en el registry,
+ * o null si la versión no está publicada.
+ * @param {string} name
+ * @param {string} version
+ * @returns {Promise<Date | null>}
+ */
+export async function getPublishTime(name, version) {
+    const packument = await fetchRegistry(`https://registry.npmjs.org/${name.replace('/', '%2F')}`, 'application/json');
+    const time = isRecord(packument) && isRecord(packument.time) ? packument.time[version] : undefined;
+    return typeof time === 'string' ? new Date(time) : null;
+}
+
+/**
  * @param {unknown} run
  * @returns {RunInfo | null}
  */
@@ -324,18 +337,19 @@ const ACTIVE_JOB_STATUSES = ['in_progress'];
 const WAITING_JOB_STATUSES = ['queued', 'waiting', 'pending', 'requested'];
 
 /**
- * Describe en qué está una ejecución que no terminó: el job que está corriendo y su paso en curso,
+ * Describe en qué está una ejecución que no terminó: el job que está corriendo (y, con `withStep`, su paso en curso),
  * o, si ninguno corre, el job que espera runner. Devuelve null si no hay nada que agregar.
  * @param {PackageInfo} info
  * @param {number} runId
  * @param {string | null} token
+ * @param {boolean} withStep
  * @returns {Promise<string | null>}
  */
-export async function getRunProgress(info, runId, token) {
+export async function getRunProgress(info, runId, token, withStep) {
     const jobs = onlyRecords(recordArray(await githubGet(info, `/actions/runs/${runId}/jobs?per_page=100`, token), 'jobs'));
     const running = jobs.find((job) => typeof job.status === 'string' && ACTIVE_JOB_STATUSES.includes(job.status));
     if (running != null) {
-        const step = onlyRecords(running.steps)
+        const step = !withStep ? undefined : onlyRecords(running.steps)
             .find((candidate) => typeof candidate.status === 'string' && ACTIVE_JOB_STATUSES.includes(candidate.status));
         return `job "${jobName(running)}"` + (step != null && typeof step.name === 'string' ? `, paso "${step.name}"` : '');
     }
@@ -408,6 +422,7 @@ function runFailed(run) {
  *   info: PackageInfo,
  *   dir: string,
  *   log: LogFunction,
+ *   verbose: boolean,
  *   tag: string,
  *   sha: string | null,
  *   uncommitted: boolean,
@@ -443,9 +458,10 @@ function runFailed(run) {
 /**
  * @param {string} dir
  * @param {LogFunction} log
+ * @param {boolean} verbose
  * @returns {Promise<WatchState>}
  */
-async function prepareWatch(dir, log) {
+async function prepareWatch(dir, log, verbose) {
     const info = await readPackageInfo(dir);
     const tag = `${TAG_PREFIX}${info.version}`;
     const token = await getGithubToken();
@@ -455,6 +471,7 @@ async function prepareWatch(dir, log) {
         info,
         dir,
         log,
+        verbose,
         tag,
         sha,
         uncommitted,
@@ -632,7 +649,7 @@ async function checkActions(state, now) {
 async function describeProgress(state, run) {
     if (state.token == null) return null;
     try {
-        return await getRunProgress(state.info, run.id, state.token);
+        return await getRunProgress(state.info, run.id, state.token, state.verbose);
     } catch {
         return null;
     }
@@ -754,8 +771,10 @@ function checkTimeout(state) {
  * @typedef {{
  *   dir: string,
  *   log: LogFunction,
+ *   verbose?: boolean,
  * }} FollowOptions
- * dir: carpeta del paquete (la que tiene el package.json); log: recibe cada línea a informar.
+ * dir: carpeta del paquete (la que tiene el package.json); log: recibe cada línea a informar;
+ * verbose: informa también el paso en curso de cada job (por omisión, solo el job).
  */
 
 /**
@@ -767,7 +786,7 @@ function checkTimeout(state) {
  * @returns {Promise<number>}
  */
 export async function followPush(options) {
-    const state = await prepareWatch(resolve(options.dir), options.log);
+    const state = await prepareWatch(resolve(options.dir), options.log, options.verbose ?? false);
     printHeader(state);
     for (let tick = 0; ; tick++) {
         const tickStart = Date.now();
@@ -780,7 +799,7 @@ export async function followPush(options) {
 /** @typedef {{ alt: string, url: string }} Badge */
 /**
  * Lo que muestra una cucarda: su texto en dos partes y el color de fondo de cada una (`#rrggbb`).
- * Una imagen que no es SVG (por ejemplo, una bandera de idioma) no tiene texto: llega con `message` null.
+ * Si el SVG tiene un solo texto, `message` es null.
  * @typedef {{ label: string, message: string | null, labelColor: string | null, color: string | null }} BadgeImage
  */
 
