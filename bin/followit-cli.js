@@ -5,13 +5,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { cli, parseCommandLine, runMain } from 'commendatore';
 import {
     followPush, getLatestPublished, readReadmeBadges, fetchBadge, describeError, EXIT_CODE, EXIT_CODE_DESCRIPTION,
-} from '../followit.js';
+} from '../lib/followit.js';
 
-/** @typedef {import('../followit.js').LogLevel} LogLevel */
-/** @typedef {import('../followit.js').FollowOptions} FollowOptions */
-/** @typedef {import('../followit.js').FollowResult} FollowResult */
-/** @typedef {import('../followit.js').Badge} Badge */
-/** @typedef {import('../followit.js').BadgeImage} BadgeImage */
+/** @typedef {import('../lib/followit.js').LogLevel} LogLevel */
+/** @typedef {import('../lib/followit.js').FollowOptions} FollowOptions */
+/** @typedef {import('../lib/followit.js').FollowResult} FollowResult */
+/** @typedef {import('../lib/followit.js').Badge} Badge */
+/** @typedef {import('../lib/followit.js').BadgeImage} BadgeImage */
 /** @typedef {import('commendatore').ExitCode} ExitCode */
 
 /** Secuencias ANSI para escribir en rojo, en amarillo, en blanco, volver al color normal y borrar la línea actual. */
@@ -62,7 +62,7 @@ function formatTime(time) {
  * ese mensaje; si el mensaje siguiente es el mismo, en lugar de repetirlo se agrega un punto a esa línea.
  * `close` termina la línea que haya quedado abierta.
  * @param {(text: string) => void} write
- * @returns {{ log: import('../followit.js').LogFunction, close: () => void }}
+ * @returns {{ log: import('../lib/followit.js').LogFunction, close: () => void }}
  */
 export function createOutput(write) {
     /** el mensaje de la línea de estado abierta (a la que se le agregan puntos), o null si no hay una */

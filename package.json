@@ -4,16 +4,16 @@
   "description": "Sigue un push: los workflows de GitHub Actions del último commit, la publicación en npm si el push publica una versión, y las cucardas del README",
   "author": "ari.dc.uba.ar",
   "type": "module",
-  "main": "followit.js",
+  "main": "lib/followit.js",
   "exports": {
-    ".": "./followit.js"
+    ".": "./lib/followit.js"
   },
   "bin": {
     "followit": "bin/followit-cli.js"
   },
   "files": [
     "bin",
-    "followit.js"
+    "lib"
   ],
   "engines": {
     "node": ">=22.18"
