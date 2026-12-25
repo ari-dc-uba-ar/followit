@@ -20,6 +20,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const execFileAsync = promisify(execFile);
 
 const TAG_PREFIX = 'v';
+/** el workflow que publica la versión en npm */
+const PUBLISH_WORKFLOW_FILE = 'publish.yml';
 const GIT_REMOTE = 'origin';
 /** npm se consulta en cada vuelta; con token, GitHub también */
 const TICK_MS = 5000;
@@ -50,7 +52,7 @@ export const EXIT_CODE_DESCRIPTION = Object.freeze({
 const NPM_NAME_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
 /** @typedef {{ name: string, version: string, owner: string, repo: string }} PackageInfo */
-/** @typedef {'info' | 'warning'} LogLevel */
+/** @typedef {'info' | 'warning' | 'error'} LogLevel */
 /**
  * Recibe cada línea a informar. Las advertencias llegan con level 'warning' para que quien muestre
  * la salida pueda destacarlas (por ejemplo, con color); por omisión se informan como cualquier línea.
@@ -58,7 +60,10 @@ const NPM_NAME_PATTERN = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]
  * la salida decida cómo presentarlo; las demás (encabezado, detalles) llegan sin `time`.
  * @typedef {(line: string, level?: LogLevel, time?: Date) => void} LogFunction
  */
-/** @typedef {{ id: number, workflowId: number, name: string, status: string, conclusion: string | null, htmlUrl: string }} RunInfo */
+/**
+ * file: el nombre del archivo del workflow (por ejemplo, `publish.yml`).
+ * @typedef {{ id: number, workflowId: number, name: string, file: string, status: string, conclusion: string | null, htmlUrl: string }} RunInfo
+ */
 
 /** @type {Record<string, string>} */
 const STATUS_TEXT = {
@@ -232,16 +237,18 @@ export async function getNpmVersionStatus(name, version) {
 }
 
 /**
- * Fecha en que se publicó una versión, según el documento completo del paquete en el registry,
- * o null si la versión no está publicada.
+ * La última versión publicada (la del dist-tag `latest`) y su fecha de publicación, según el documento completo
+ * del paquete en el registry, o null si el paquete no tiene versiones publicadas.
  * @param {string} name
- * @param {string} version
- * @returns {Promise<Date | null>}
+ * @returns {Promise<{ version: string, time: Date | null } | null>}
  */
-export async function getPublishTime(name, version) {
+export async function getLatestPublished(name) {
     const packument = await fetchRegistry(`https://registry.npmjs.org/${name.replace('/', '%2F')}`, 'application/json');
-    const time = isRecord(packument) && isRecord(packument.time) ? packument.time[version] : undefined;
-    return typeof time === 'string' ? new Date(time) : null;
+    if (!isRecord(packument) || !isRecord(packument['dist-tags'])) return null;
+    const version = packument['dist-tags'].latest;
+    if (typeof version !== 'string') return null;
+    const time = isRecord(packument.time) ? packument.time[version] : undefined;
+    return { version, time: typeof time === 'string' ? new Date(time) : null };
 }
 
 /**
@@ -250,12 +257,14 @@ export async function getPublishTime(name, version) {
  */
 function parseRun(run) {
     if (!isRecord(run)) return null;
-    const { id, workflow_id: workflowId, name, status, conclusion, html_url: htmlUrl } = run;
+    const { id, workflow_id: workflowId, name, path, status, conclusion, html_url: htmlUrl } = run;
     if (typeof id !== 'number' || typeof workflowId !== 'number' || typeof status !== 'string' || typeof htmlUrl !== 'string') return null;
+    const runName = typeof name === 'string' ? name : `workflow ${workflowId}`;
     return {
         id,
         workflowId,
-        name: typeof name === 'string' ? name : `workflow ${workflowId}`,
+        name: runName,
+        file: typeof path === 'string' ? path.slice(path.lastIndexOf('/') + 1) : runName,
         status,
         conclusion: typeof conclusion === 'string' ? conclusion : null,
         htmlUrl,
@@ -442,7 +451,9 @@ function runFailed(run) {
  *   pushedAt: number | null,
  *   headSha: string | null,
  *   publishExpected: boolean,
+ *   publishFailed: boolean,
  *   npmPublished: boolean,
+ *   failedWorkflows: string[],
  *   runsDone: boolean,
  *   runsFailed: boolean,
  *   runsUnknown: boolean,
@@ -452,6 +463,8 @@ function runFailed(run) {
  * vuelta del ciclo no cambió ninguno.
  * headSha: el último commit pusheado, cuyos workflows se siguen.
  * publishExpected: si el push publica una versión (el tag existe y la versión todavía no está en npm).
+ * publishFailed: el workflow que publica falló, o terminaron los demás y no hubo ninguna ejecución de él.
+ * failedWorkflows: los archivos de los workflows que fallaron.
  * runsUnknown: sin token se agotaron las consultas a GitHub antes de que terminaran los workflows.
  */
 
@@ -491,7 +504,9 @@ async function prepareWatch(dir, log, verbose) {
         pushedAt: null,
         headSha: null,
         publishExpected: false,
+        publishFailed: false,
         npmPublished: false,
+        failedWorkflows: [],
         runsDone: false,
         runsFailed: false,
         runsUnknown: false,
@@ -588,23 +603,25 @@ function shouldQueryGithub(state, tick) {
  * @param {string} name
  * @param {string} text
  * @param {Date} now
+ * @param {LogLevel} [level]
  * @returns {void}
  */
-function reportStatus(state, name, text, now) {
+function reportStatus(state, name, text, now, level = 'info') {
     state.statusChecks++;
     if (state.reportedStatus.get(name) === text) return;
     state.reportedStatus.set(name, text);
     state.lastStatusLine = `${name}: ${text}`;
     state.statusLines++;
-    state.log(state.lastStatusLine, 'info', now);
+    state.log(state.lastStatusLine, level, now);
 }
 
 /**
  * Consulta los workflows de los commits seguidos. Informa el enlace de cada ejecución nueva, el estado de cada una
- * que cambió y el detalle de cada una que falla, y devuelve si terminaron.
+ * que cambió y el detalle de cada una que falla, y devuelve si terminaron, los workflows que fallaron
+ * y si falló la publicación (falló el workflow que publica, o terminaron todos y no hubo ninguna ejecución de él).
  * @param {WatchState} state
  * @param {Date} now
- * @returns {Promise<{ done: boolean, failed: boolean }>}
+ * @returns {Promise<{ done: boolean, failedWorkflows: string[], publishFailed: boolean }>}
  */
 async function checkActions(state, now) {
     state.githubQueries++;
@@ -614,12 +631,12 @@ async function checkActions(state, now) {
         runs = await getCommitRuns(state.info, followedCommits(state), state.token);
     } catch (err) {
         reportStatus(state, 'actions', `error (${describeError(err)})`, now);
-        return { done: false, failed: false };
+        return { done: false, failedWorkflows: [], publishFailed: false };
     }
     if (runs.length === 0) {
         const done = state.pushedAt != null && Date.now() - state.pushedAt > NO_RUNS_GRACE_MS;
         reportStatus(state, 'actions', done ? 'no hay ejecuciones para este commit' : 'todavía sin ejecuciones', now);
-        return { done, failed: false };
+        return { done, failedWorkflows: [], publishFailed: done };
     }
     for (const run of runs) {
         if (!state.shownRunUrls.has(run.htmlUrl)) {
@@ -627,15 +644,19 @@ async function checkActions(state, now) {
             state.shownRunUrls.add(run.htmlUrl);
         }
         const progress = run.status === 'completed' ? null : await describeProgress(state, run);
-        reportStatus(state, run.name, describeRun(run) + (progress != null ? ` — ${progress}` : ''), now);
+        const level = runFailed(run) ? 'error' : 'info';
+        reportStatus(state, run.name, describeRun(run) + (progress != null ? ` — ${progress}` : ''), now, level);
         if (runFailed(run) && !state.reportedFailures.has(run.id)) {
             state.reportedFailures.add(run.id);
-            (await describeFailure(state, run)).forEach((detail) => { state.log(`      ${detail}`); });
+            (await describeFailure(state, run)).forEach((detail) => { state.log(`      ${detail}`, 'error'); });
         }
     }
+    const done = runs.every((run) => run.status === 'completed');
+    const publishRun = runs.find((run) => run.file === PUBLISH_WORKFLOW_FILE);
     return {
-        done: runs.every((run) => run.status === 'completed'),
-        failed: runs.some(runFailed),
+        done,
+        failedWorkflows: runs.filter(runFailed).map((run) => run.file),
+        publishFailed: publishRun != null ? runFailed(publishRun) : done,
     };
 }
 
@@ -708,7 +729,9 @@ async function watchTick(state, tick) {
     if (shouldQueryGithub(state, tick)) {
         const actions = await checkActions(state, now);
         state.runsDone = actions.done;
-        state.runsFailed = actions.failed;
+        state.runsFailed = actions.failedWorkflows.length > 0;
+        state.failedWorkflows = actions.failedWorkflows;
+        state.publishFailed = actions.publishFailed;
     }
     if (state.statusChecks > statusChecks && state.statusLines === statusLines && state.lastStatusLine != null) {
         state.log(state.lastStatusLine, 'info', now);
@@ -725,10 +748,9 @@ async function watchTick(state, tick) {
  * @returns {number | null} el código de salida si ya se sabe el resultado, o null para seguir
  */
 function finalResult(state) {
-    if (state.runsDone && state.runsFailed) return EXIT_CODE.workflowFailed;
-    const npmDone = !state.publishExpected || state.npmPublished;
-    if (!npmDone) return null;
-    if (state.runsDone) return EXIT_CODE.success;
+    const waitingNpm = state.publishExpected && !state.npmPublished && !state.publishFailed;
+    if (waitingNpm) return null;
+    if (state.runsDone) return state.runsFailed ? EXIT_CODE.workflowFailed : EXIT_CODE.success;
     if (state.runsUnknown) return EXIT_CODE.timeout;
     return null;
 }
@@ -778,12 +800,40 @@ function checkTimeout(state) {
  */
 
 /**
+ * Lo que se sabe al terminar de seguir el push. publication:
+ * - published: el push publicaba la versión y ya está en npm.
+ * - failed: el push publicaba la versión, pero falló el workflow que publica o no hubo ninguna ejecución de él.
+ * - pending: el push publicaba la versión, pero se dejó de esperar antes de que apareciera en npm.
+ * - notExpected: el push no publicaba una versión (ya estaba en npm o no tiene tag), o no se llegó a confirmar el push.
+ * @typedef {{
+ *   code: number,
+ *   name: string,
+ *   version: string,
+ *   publication: 'published' | 'failed' | 'pending' | 'notExpected',
+ *   failedWorkflows: string[],
+ * }} FollowResult
+ */
+
+/**
+ * @param {WatchState} state
+ * @param {number} code
+ * @returns {FollowResult}
+ */
+function followResult(state, code) {
+    const { name, version } = state.info;
+    const publication = !state.publishExpected ? 'notExpected'
+        : state.npmPublished ? 'published'
+            : state.publishFailed ? 'failed' : 'pending';
+    return { code, name, version, publication, failedWorkflows: state.failedWorkflows };
+}
+
+/**
  * Sigue el push de la carpeta `options.dir` hasta que terminan los workflows del último commit y, si el push publica
- * una versión, hasta que está en npm; informa una línea por cada consulta (cada 5 s).
- * Devuelve EXIT_CODE.success, EXIT_CODE.workflowFailed o EXIT_CODE.timeout.
+ * una versión, hasta que está en npm o falla el workflow que la publica; informa una línea por cada consulta (cada 5 s).
+ * El código del resultado es EXIT_CODE.success, EXIT_CODE.workflowFailed o EXIT_CODE.timeout.
  * Si el package.json no es válido o el repositorio no es de GitHub, lanza un error.
  * @param {FollowOptions} options
- * @returns {Promise<number>}
+ * @returns {Promise<FollowResult>}
  */
 export async function followPush(options) {
     const state = await prepareWatch(resolve(options.dir), options.log, options.verbose ?? false);
@@ -791,7 +841,7 @@ export async function followPush(options) {
     for (let tick = 0; ; tick++) {
         const tickStart = Date.now();
         const exitCode = await watchTick(state, tick);
-        if (exitCode != null) return exitCode;
+        if (exitCode != null) return followResult(state, exitCode);
         await sleep(Math.max(0, TICK_MS - (Date.now() - tickStart)));
     }
 }

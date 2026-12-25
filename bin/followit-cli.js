@@ -4,16 +4,18 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { cli, parseCommandLine, runMain } from 'commendatore';
 import {
-    followPush, readPackageInfo, getPublishTime, readReadmeBadges, fetchBadge, describeError, EXIT_CODE, EXIT_CODE_DESCRIPTION,
+    followPush, getLatestPublished, readReadmeBadges, fetchBadge, describeError, EXIT_CODE, EXIT_CODE_DESCRIPTION,
 } from '../followit.js';
 
 /** @typedef {import('../followit.js').LogLevel} LogLevel */
 /** @typedef {import('../followit.js').FollowOptions} FollowOptions */
+/** @typedef {import('../followit.js').FollowResult} FollowResult */
 /** @typedef {import('../followit.js').Badge} Badge */
 /** @typedef {import('../followit.js').BadgeImage} BadgeImage */
 /** @typedef {import('commendatore').ExitCode} ExitCode */
 
-/** Secuencias ANSI para escribir en amarillo, en blanco, volver al color normal y borrar la línea actual. */
+/** Secuencias ANSI para escribir en rojo, en amarillo, en blanco, volver al color normal y borrar la línea actual. */
+const ANSI_RED = '\u001b[31m';
 const ANSI_YELLOW = '\u001b[33m';
 const ANSI_WHITE = '\u001b[97m';
 const ANSI_RESET = '\u001b[0m';
@@ -43,7 +45,8 @@ const useColor = process.stdout.isTTY === true && !process.env.NO_COLOR;
  * @returns {string}
  */
 function colored(line, level) {
-    return level === 'warning' && useColor ? `${ANSI_YELLOW}${line}${ANSI_RESET}` : line;
+    if (!useColor || level === 'info') return line;
+    return `${level === 'error' ? ANSI_RED : ANSI_YELLOW}${line}${ANSI_RESET}`;
 }
 
 /**
@@ -135,10 +138,10 @@ export async function main(argv) {
         log: output.log,
         verbose: parsed.flags.verbose === true,
     };
-    /** @type {number} */
-    let code;
+    /** @type {FollowResult} */
+    let result;
     try {
-        code = await followPush(options);
+        result = await followPush(options);
     } catch (err) {
         output.close();
         console.error(describeError(err));
@@ -146,9 +149,9 @@ export async function main(argv) {
     } finally {
         output.close();
     }
-    await showPublishAge(options.dir);
+    await showSummary(result);
     await showBadges(options.dir);
-    return code;
+    return result.code;
 }
 
 /**
@@ -165,18 +168,32 @@ export function formatAge(ms) {
 }
 
 /**
- * Informa hace cuánto se publicó en npm la versión del package.json, o que no está publicada.
- * @param {string} dir
+ * Cómo quedó la publicación cuando el push no publicaba una versión: la última versión publicada y hace cuánto.
+ * @param {string} name
+ * @returns {Promise<string>}
+ */
+async function describeLatestPublished(name) {
+    try {
+        const latest = await getLatestPublished(name);
+        if (latest == null) return 'sin versiones publicadas en npm';
+        return `última publicada: v${latest.version}` + (latest.time != null ? ` ${formatAge(Date.now() - latest.time.getTime())}` : '');
+    } catch (err) {
+        return colored(`no se pudo consultar npm: ${describeError(err)}`, 'warning');
+    }
+}
+
+/**
+ * Informa en un renglón cómo quedó la publicación y qué workflows fallaron.
+ * @param {FollowResult} result
  * @returns {Promise<void>}
  */
-async function showPublishAge(dir) {
-    try {
-        const { name, version } = await readPackageInfo(dir);
-        const published = await getPublishTime(name, version);
-        process.stdout.write(`v${version} ${published == null ? 'no publicada' : formatAge(Date.now() - published.getTime())}\n`);
-    } catch (err) {
-        console.error(colored(`no se pudo consultar la fecha de publicación: ${describeError(err)}`, 'warning'));
-    }
+async function showSummary(result) {
+    const publication = result.publication === 'published' ? `v${result.version} publicada`
+        : result.publication === 'failed' ? colored(`v${result.version} no se pudo publicar`, 'error')
+            : result.publication === 'pending' ? colored(`v${result.version} todavía no publicada`, 'warning')
+                : await describeLatestPublished(result.name);
+    const failed = result.failedWorkflows.length > 0 ? colored(` — GA fallidos: ${result.failedWorkflows.join(' ')}`, 'error') : '';
+    process.stdout.write(`${publication}${failed}\n`);
 }
 
 /**

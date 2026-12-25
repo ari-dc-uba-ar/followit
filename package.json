@@ -37,7 +37,7 @@
     "commendatore": "^0.1.0"
   },
   "devDependencies": {
-    "qa-control": "^1.0.1"
+    "qa-control": "^1.0.2"
   },
   "scripts": {
     "test": "echo no tests yet!",
@@ -50,7 +50,6 @@
     "gha": {
       "skip_tests": true
     },
-    "multilang": "no",
     "silenced": [
       "invalid_repository_section_in_package_json"
     ]
