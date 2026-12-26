@@ -37,7 +37,7 @@
     "commendatore": "^0.1.0"
   },
   "devDependencies": {
-    "qa-control": "^1.0.2"
+    "qa-control": "^1.0.4"
   },
   "scripts": {
     "test": "echo no tests yet!",
