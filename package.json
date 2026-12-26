@@ -1,6 +1,6 @@
 {
   "name": "followit",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Sigue un push: los workflows de GitHub Actions del último commit, la publicación en npm si el push publica una versión, y las cucardas del README",
   "author": "ari.dc.uba.ar",
   "type": "module",
